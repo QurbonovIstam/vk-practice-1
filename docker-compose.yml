@@ -1,0 +1,111 @@
+# Локальный Lakehouse: MinIO (S3) + PostgreSQL + Lakekeeper (Iceberg REST Catalog) + Trino
+# Опционально: Metabase (docker compose --profile bi up -d)
+name: lakehouse-q3
+
+services:
+  minio:
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}
+    container_name: lakehouse-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio-root-user
+      MINIO_ROOT_PASSWORD: minio-root-password
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # веб-консоль
+    volumes:
+      - minio-data:/data
+
+  minio-init:
+    image: ${MC_IMAGE:-minio/mc:latest}
+    container_name: lakehouse-minio-init
+    depends_on:
+      - minio
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until mc alias set local http://minio:9000 minio-root-user minio-root-password; do sleep 2; done
+        mc mb --ignore-existing local/warehouse
+        echo "bucket warehouse ready"
+
+  db:
+    image: postgres:16
+    container_name: lakehouse-pg
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  lakekeeper-migrate:
+    image: ${LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
+    container_name: lakehouse-lakekeeper-migrate
+    command: ["migrate"]
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_ENCRYPTION_KEY: local-dev-only-change-me
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@db:5432/postgres
+      RUST_LOG: info
+    depends_on:
+      db:
+        condition: service_healthy
+
+  lakekeeper:
+    image: ${LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest-main}
+    container_name: lakehouse-lakekeeper
+    command: ["serve"]
+    environment: *lakekeeper-env
+    ports:
+      - "8181:8181"
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  lakekeeper-init:
+    image: curlimages/curl:latest
+    container_name: lakehouse-lakekeeper-init
+    entrypoint: ["/bin/sh", "/init.sh"]
+    volumes:
+      - ./scripts/init_lakekeeper.sh:/init.sh:ro
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  trino:
+    image: ${TRINO_IMAGE:-trinodb/trino:476}
+    container_name: lakehouse-trino
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+    depends_on:
+      lakekeeper-init:
+        condition: service_completed_successfully
+
+  # Часть 2, п. 6.2 — BI поверх lakehouse (запуск: docker compose --profile bi up -d)
+  metabase:
+    image: metabase/metabase:latest
+    container_name: lakehouse-metabase
+    profiles: ["bi"]
+    ports:
+      - "3000:3000"
+    depends_on:
+      - trino
+
+volumes:
+  minio-data:
+  pg-data:
